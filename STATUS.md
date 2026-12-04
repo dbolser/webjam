@@ -16,7 +16,7 @@ lit-html on the front end.
   awake, lock-screen controls, resume where you left off.
 - **Also merged:** a Google sign-in site starts empty, with no sample people
   (#9), request access with an admin page at /admin (#10), and YouTube
-  channel-link public playlist discovery/import (`2d2bf82`).
+  channel-link public playlist discovery/import (`2d2bf82`, review fixes #12).
 - **Design:** "Sunny pop" (#11): white page, five bright accents, tinted
   playlist cards, pill buttons, system font. Dan picked it over Mixtape pastel
   and Bold blocks, after rejecting the dark serif look and the Webjay restyle
@@ -41,7 +41,7 @@ TODO).
   is `webjam`.
 - The app lives in `/opt/webjam/app` (a copied tree, not a git checkout). The
   database is `/var/lib/webjam/webjam.db`.
-- Runs main (2d2bf82) in Google sign-in mode, with no site password.
+- Runs main (6f80978) in Google sign-in mode, with no site password.
   Settings are in `/etc/webjam/env` (root-only), loaded by the drop-in
   `/etc/systemd/system/webjam.service.d/google.conf`: the OAuth client, the
   session secret, `WEBJAM_ADMIN_EMAILS` and the Gmail SMTP settings (an app
@@ -50,7 +50,8 @@ TODO).
   is deliberately unset, because it would overwrite the database list at startup.
 - Deploy: `git archive` main, unpack into a new folder, swap it in for
   `/opt/webjam/app`, then run `uv sync --frozen --no-dev` *in place* as the
-  webjam user (a venv breaks if its folder is renamed). The previous tree is
+  webjam user with `UV_CACHE_DIR=/opt/webjam/.cache/uv` (webjam cannot write
+  its home; a venv breaks if its folder is renamed). The previous tree is
   kept as `/opt/webjam/app.prev`; backups are in `/root/webjam-backups`.
 - The Hetzner Cloud API token that was saved on chaz on 2026-11-10 is gone.
   Changing the server, firewall or DNS through Hetzner needs a new token. SSH
