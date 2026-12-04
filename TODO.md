@@ -14,6 +14,17 @@
   before it sees the end, so `handleEnd()` never runs. Fix: treat a pause
   within 0.5 s of `item.end` as the end (static/js/player/player.js, the
   `YT_PAUSED` branch).
+- YouTube fetches (channel and playlist import, app/youtube.py) follow
+  redirects without re-checking the host, read whole bodies with no size cap,
+  and have only per-read timeouts, so a slow answer can hold one of the four
+  outbound slots. Fix: check redirect hosts, cap bytes, add an overall
+  deadline (#12).
+- The single-playlist fallback scans the whole page for `"videoId"`, so it can
+  pick up recommended videos (app/youtube.py, inspect_youtube_playlist_or_urls)
+  (#12).
+- `thumbSrc` (static/js/format.js) accepts lookalike hosts such as
+  `evilytimg.com`: require a dot before `ytimg.com`, as
+  `_safe_playlist_thumbnail` in app/youtube.py does (#12).
 
 ## Chores
 

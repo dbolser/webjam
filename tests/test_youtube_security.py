@@ -583,7 +583,6 @@ def test_ttl_cache_expiry_and_size_bound():
         ("https://www.youtube.com/channel/UC3I2GFN_F8WudD_2jUZbojA/playlists", "channel_id", "UC3I2GFN_F8WudD_2jUZbojA", "/channel/UC3I2GFN_F8WudD_2jUZbojA/playlists"),
         ("https://www.youtube.com/c/KEXPRadio/playlists", "custom", "KEXPRadio", "/c/KEXPRadio/playlists"),
         ("https://www.youtube.com/user/kexpradio", "user", "kexpradio", "/user/kexpradio/playlists"),
-        ("https://www.youtube.com/kexpradio", "custom", "kexpradio", "/kexpradio/playlists"),
         ("@KEXP", "handle", "@KEXP", "/@KEXP/playlists"),
         ("UC3I2GFN_F8WudD_2jUZbojA", "channel_id", "UC3I2GFN_F8WudD_2jUZbojA", "/channel/UC3I2GFN_F8WudD_2jUZbojA/playlists"),
     ],
@@ -604,6 +603,8 @@ def test_extract_channel_ref_supports_known_forms(text, expected_kind, expected_
         f"https://www.youtube.com/shorts/{VID}",
         "https://www.youtube.com/results?search_query=kexp",
         "https://www.youtube.com/feed/subscriptions",
+        "https://www.youtube.com/kexpradio",  # legacy bare slugs are not accepted
+        "https://www.youtube.com/trending",
         "https://www.youtube.com/@KEXP?list=PLVkZCaO56dXU",
         "https://evil.example/@KEXP",
         "https://evil.example/?u=youtube.com/@KEXP",
@@ -695,3 +696,97 @@ def test_inspect_channel_vs_playlist_flow(fake):
     assert pl_report["source_type"] == "youtube_playlist"
     assert pl_report["youtube_playlist_id"] == "PLVkZCaO56dXU"
     assert [t["video_id"] for t in pl_report["tracks"]] == [VID]
+
+
+def _wrap(fake, override):
+    """Answer some requests with `override(request)`; anything it returns None for goes to the fake."""
+    base = fake.handler
+
+    async def handler(request):
+        fake.requests.append(request)
+        res = override(request)
+        if res is not None:
+            return res
+        fake.requests.pop()
+        return await base(request)
+
+    fake.handler = handler
+
+
+def test_channel_without_playlists_tab_ignores_home_shelves(fake):
+    init = {
+        "metadata": {"channelMetadataRenderer": {"title": "Home Only", "externalId": "UC1111111111111111111111"}},
+        "contents": {"twoColumnBrowseResultsRenderer": {"tabs": [
+            {"tabRenderer": {"title": "Home", "selected": True, "content": {"items": [
+                {"lockupViewModel": {"contentId": "PLsomeoneElse123", "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST"}},
+                {"continuationCommand": {"token": "HOME_TOK"}},
+            ]}}},
+            {"tabRenderer": {"title": "Videos", "selected": False}},
+        ]}},
+    }
+    _wrap(fake, lambda r: httpx.Response(200, text=f"<script>var ytInitialData = {json.dumps(init)};</script>")
+          if r.url.path == "/@homeonly/playlists" else None)
+    res = asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/@homeonly"))
+    assert res["playlists"] == []
+    assert [r.url.path for r in fake.requests] == ["/@homeonly/playlists"]  # no browse POST for Home's token
+
+
+def test_channel_cache_keeps_channel_id_case(fake):
+    a = asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv"))
+    n = len(fake.requests)
+    asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/channel/UCABCDEFGHIJKLMNOPQRSTUV"))
+    assert a["playlists"] and len(fake.requests) > n  # a different channel, so not a cache hit
+
+
+def test_failed_continuation_is_returned_but_not_cached(fake):
+    _wrap(fake, lambda r: httpx.Response(503) if r.url.path == "/youtubei/v1/browse" else None)
+    res = asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/@KEXP"))
+    assert [p["id"] for p in res["playlists"]] == ["PLVkZCaO56dXU", "PLClassic12345"]
+    n = len(fake.requests)
+    asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/@KEXP"))
+    assert len(fake.requests) > n
+
+
+def test_api_mode_does_not_guess_custom_urls_as_handles(fake, monkeypatch):
+    monkeypatch.setenv("YOUTUBE_API_KEY", "k")
+    with pytest.raises(ValueError, match="@handle"):
+        asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/c/KEXP"))
+    assert fake.requests == []
+
+
+def test_api_mode_user_links_use_username_only(fake, monkeypatch):
+    monkeypatch.setenv("YOUTUBE_API_KEY", "k")
+    with pytest.raises(ValueError, match="Could not find"):
+        asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/user/KEXP"))
+    assert [dict(r.url.params).get("forHandle") for r in fake.requests] == [None]
+
+
+def test_playlist_with_malformed_metadata_falls_back_to_video_ids(fake):
+    init = json.dumps({"metadata": None, "x": {"videoId": VID}}, separators=(",", ":"))  # compact, like YouTube
+    _wrap(fake, lambda r: httpx.Response(200, text=f"<script>var ytInitialData = {init};</script>")
+          if r.url.path == "/playlist" and r.url.params.get("list") == "PLbrokenMeta1" else None)
+    report = asyncio.run(youtube.inspect_youtube_playlist_or_urls("https://www.youtube.com/playlist?list=PLbrokenMeta1"))
+    assert [t["video_id"] for t in report["tracks"]] == [VID]
+
+
+def test_continuation_without_innertube_key_is_not_cached(fake):
+    base = fake.handler
+
+    async def no_cfg(request):
+        res = await base(request)
+        if request.url.path == "/@KEXP/playlists":
+            res = httpx.Response(200, text=res.text.replace("INNERTUBE_API_KEY", "NO_KEY"))
+        return res
+
+    fake.handler = no_cfg
+    asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/@KEXP"))
+    n = len(fake.requests)
+    asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/@KEXP"))
+    assert len(fake.requests) > n
+
+
+def test_empty_channel_result_is_not_cached(fake):
+    asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/@empty"))
+    n = len(fake.requests)
+    asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/@empty"))
+    assert len(fake.requests) > n  # the owner may have just made a playlist public

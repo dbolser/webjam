@@ -328,10 +328,10 @@ async function resolveAndPaste(list, text, html) {
     return;
   }
   const items = (res.items || []).map((it) => ({ ...it, track_id: it.ref && it.ref.track_id }));
-  const pointer = (res.pointers || []).find((p) => p.type === 'youtube_playlist');
+  const pointer = (res.pointers || []).find((p) => p.type === 'youtube_playlist' || p.type === 'youtube_channel');
   if (items.length) pasteItems(list, items, { mode: 'copy' });
   if (pointer) {
-    toast.show('That link is a YouTube playlist.', slots.has('import.open')
+    toast.show(pointer.type === 'youtube_channel' ? 'That link is a YouTube channel.' : 'That link is a YouTube playlist.', slots.has('import.open')
       ? { action: { label: 'Import it', run: () => slots.call('import.open', { source: pointer.source_input, pointer }) } } : {});
   } else if (!items.length) {
     toast.show('Nothing in that paste could be added.');
