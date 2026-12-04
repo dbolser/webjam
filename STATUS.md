@@ -1,6 +1,6 @@
 # Webjam status
 
-Last updated 2026-11-20.
+Last updated 2026-12-04.
 
 ## What it is
 
@@ -15,7 +15,8 @@ lit-html on the front end.
   front end with discovery (#6), and phone playback (#7): keep the screen
   awake, lock-screen controls, resume where you left off.
 - **Also merged:** a Google sign-in site starts empty, with no sample people
-  (#9), and request access with an admin page at /admin (#10).
+  (#9), request access with an admin page at /admin (#10), and YouTube
+  channel-link public playlist discovery/import (`2d2bf82`).
 - **Design:** "Sunny pop" (#11): white page, five bright accents, tinted
   playlist cards, pill buttons, system font. Dan picked it over Mixtape pastel
   and Bold blocks, after rejecting the dark serif look and the Webjay restyle
@@ -40,7 +41,7 @@ TODO).
   is `webjam`.
 - The app lives in `/opt/webjam/app` (a copied tree, not a git checkout). The
   database is `/var/lib/webjam/webjam.db`.
-- Runs main (fea2a09) in Google sign-in mode, with no site password.
+- Runs main (2d2bf82) in Google sign-in mode, with no site password.
   Settings are in `/etc/webjam/env` (root-only), loaded by the drop-in
   `/etc/systemd/system/webjam.service.d/google.conf`: the OAuth client, the
   session secret, `WEBJAM_ADMIN_EMAILS` and the Gmail SMTP settings (an app
