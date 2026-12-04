@@ -52,16 +52,6 @@ _CHANNEL_TAB_SLUGS = frozenset({
     "playlists", "featured", "videos", "shorts", "streams", "live",
     "podcasts", "releases", "community", "posts", "channels", "about", "search",
 })
-_NON_CHANNEL_ROOT_PATHS = frozenset({
-    "watch", "playlist", "embed", "v", "shorts", "live", "clip", "results", "feed",
-    "gaming", "music", "podcasts", "news", "sports", "learning", "fashion", "movies",
-    "storefronts", "premium", "red", "tv", "kids", "creators", "about", "ads",
-    "howyoutubeworks", "t", "account", "channel", "c", "user", "oembed",
-    "attribution_link", "redirect", "post", "hashtag", "verify_age",
-    "supported_browsers", "signin", "logout", "oops", "404", "error",
-    "favicon.ico", "robots.txt", "sitemap.xml", "youtubei", "api",
-    "iframe_api", "player_api", "paid_memberships", "reporthistory",
-})
 
 # ---------------------------------------------------------------------------
 # Outbound request headers
@@ -787,7 +777,6 @@ def _parse_youtube_channel_url(token: str) -> Optional[Dict[str, str]]:
       - youtube.com/channel/UC...[/playlists|...]
       - youtube.com/c/<slug>[/playlists|...]
       - youtube.com/user/<name>[/playlists|...]
-      - legacy custom URLs: youtube.com/<slug>[/playlists|...]
     on youtube.com, www., m., music. hosts. Returns {kind, value, playlists_path, canonical_url} or None.
     """
     if not isinstance(token, str) or not token or len(token) > MAX_URL_TOKEN_CHARS:
@@ -867,26 +856,7 @@ def _parse_youtube_channel_url(token: str) -> Optional[Dict[str, str]]:
             "canonical_url": f"https://www.youtube.com/{first_low}/{encoded}",
         }
 
-    # Legacy custom channel URL: youtube.com/<slug>[/<tab>]
-    if len(segments) > 2:
-        return None
-    if len(segments) == 2 and urllib.parse.unquote(segments[1]).strip().lower() not in _CHANNEL_TAB_SLUGS:
-        return None
-    if first_low in _NON_CHANNEL_ROOT_PATHS:
-        return None
-    if first_low.endswith((".html", ".php", ".xml", ".txt", ".json", ".ico", ".js", ".css")):
-        return None
-    if len(first_raw) < 2 or not _SAFE_CHANNEL_SLUG_PATTERN.fullmatch(first_raw):
-        return None
-    if RAW_PLAYLIST_ID_PATTERN.match(first_raw):
-        return None
-    encoded = urllib.parse.quote(first_raw, safe="._-")
-    return {
-        "kind": "custom",
-        "value": first_raw,
-        "playlists_path": f"/{encoded}/playlists",
-        "canonical_url": f"https://www.youtube.com/{encoded}",
-    }
+    return None
 
 
 def extract_channel_ref(text: str) -> Optional[Dict[str, str]]:
@@ -1041,21 +1011,21 @@ def _pick_thumbnail_from_sources(sources: Any) -> str:
 
 
 def _find_playlists_tab_root(data: Dict[str, Any]) -> Any:
+    """The selected tab's content if it is the Playlists tab; None if another tab is selected
+    (a channel with no Playlists tab lands on Home, whose shelves hold other channels' lists).
+    Continuation JSON has no tabs and is walked whole."""
     for key in ("twoColumnBrowseResultsRenderer", "singleColumnBrowseResultsRenderer"):
         tabs = (data.get("contents") or {}).get(key, {}).get("tabs")
         if isinstance(tabs, list) and tabs:
             for tab in tabs:
                 tr = tab.get("tabRenderer") if isinstance(tab, dict) else None
                 if isinstance(tr, dict) and tr.get("selected"):
-                    return tr.get("content", tr)
-            for tab in tabs:
-                tr = tab.get("tabRenderer") if isinstance(tab, dict) else None
-                if isinstance(tr, dict):
                     ep_url = (
                         (tr.get("endpoint") or {}).get("commandMetadata", {}).get("webCommandMetadata", {}).get("url", "")
                     )
                     if ep_url.endswith("/playlists") or (tr.get("title") or "").lower() == "playlists":
                         return tr.get("content", tr)
+            return None
     return data
 
 
@@ -1206,8 +1176,9 @@ async def _fetch_channel_public_playlists_api(
     api_key: str,
     client: httpx.AsyncClient,
     max_playlists: int,
-) -> Dict[str, Any]:
-    """Fetch a channel's public playlists via the YouTube Data API v3 (honest API_HEADERS)."""
+) -> Tuple[Dict[str, Any], bool]:
+    """Fetch a channel's public playlists via the YouTube Data API v3 (honest API_HEADERS).
+    Also returns False when a later page failed, so the partial list is not cached."""
     sem = _outbound_semaphore()
 
     async def lookup_channel(params: Dict[str, str]) -> Optional[Dict[str, Any]]:
@@ -1238,12 +1209,9 @@ async def _fetch_channel_public_playlists_api(
         channel_item = await lookup_channel({"forHandle": val})
     elif kind == "user":
         channel_item = await lookup_channel({"forUsername": val})
-        if channel_item is None:
-            channel_item = await lookup_channel({"forHandle": f"@{val}"})
     else:
-        channel_item = await lookup_channel({"forHandle": f"@{val}"})
-        if channel_item is None:
-            channel_item = await lookup_channel({"forUsername": val})
+        # The Data API cannot look up /c/ custom URLs, and guessing @<slug> can find someone else.
+        raise ValueError("Paste the channel's @handle link instead (open the channel on YouTube and copy its address).")
 
     if not channel_item or not isinstance(channel_item.get("id"), str):
         raise ValueError("Could not find that YouTube channel. Check the link and try again.")
@@ -1260,6 +1228,7 @@ async def _fetch_channel_public_playlists_api(
     playlists: List[Dict[str, Any]] = []
     seen = set()
     page_token = ""
+    complete = True
     for _ in range(3):
         remaining = max_playlists - len(playlists)
         if remaining <= 0:
@@ -1278,12 +1247,14 @@ async def _fetch_channel_public_playlists_api(
         except httpx.HTTPError as exc:
             logger.warning("YouTube Data API playlists.list failed: %s", type(exc).__name__)
             if playlists:
+                complete = False
                 break
             raise httpx.HTTPError("YouTube could not be reached") from None
 
         if resp.status_code != 200:
             logger.warning("YouTube Data API playlists.list failed with HTTP %s", resp.status_code)
             if playlists:
+                complete = False
                 break
             if resp.status_code in (429, 500, 502, 503, 504):
                 raise httpx.HTTPError("YouTube returned a temporary error")
@@ -1329,15 +1300,16 @@ async def _fetch_channel_public_playlists_api(
         "channel_title": channel_title,
         "channel_url": channel_url,
         "playlists": playlists[:max_playlists],
-    }
+    }, complete
 
 
 async def _fetch_channel_public_playlists_scrape(
     ref: Dict[str, str],
     client: httpx.AsyncClient,
     max_playlists: int,
-) -> Dict[str, Any]:
-    """Fetch public playlists by loading https://www.youtube.com/<channel>/playlists HTML."""
+) -> Tuple[Dict[str, Any], bool]:
+    """Fetch public playlists by loading https://www.youtube.com/<channel>/playlists HTML.
+    Also returns False when a continuation page failed, so the partial list is not cached."""
     url = f"https://www.youtube.com{ref['playlists_path']}"
     async with _outbound_semaphore():
         resp = await client.get(url, headers=DEFAULT_HEADERS)
@@ -1372,8 +1344,10 @@ async def _fetch_channel_public_playlists_scrape(
         raise ValueError("Could not find that YouTube channel. Check the link and try again.")
 
     # Paginate additional public playlists if the page supplied an InnerTube continuation.
+    complete = True
     if continuation and len(playlists) < max_playlists:
         innertube_key, client_ver = _extract_ytcfg_values(resp.text)
+        complete = bool(innertube_key)  # a next page we cannot fetch leaves the list partial
         seen = {p["id"] for p in playlists}
         pages = 0
         while continuation and innertube_key and len(playlists) < max_playlists and pages < 3:
@@ -1390,6 +1364,7 @@ async def _fetch_channel_public_playlists_scrape(
                         },
                     )
                 if c_resp.status_code != 200:
+                    complete = False
                     break
                 c_data = c_resp.json()
                 more, continuation = _extract_channel_playlists_from_initial_data(c_data)
@@ -1402,6 +1377,7 @@ async def _fetch_channel_public_playlists_scrape(
                 if not added_any:
                     break
             except Exception:
+                complete = False
                 break
 
     channel_url = ref["canonical_url"]
@@ -1413,7 +1389,7 @@ async def _fetch_channel_public_playlists_scrape(
         "channel_title": channel_title or ref["value"],
         "channel_url": channel_url,
         "playlists": playlists[:max_playlists],
-    }
+    }, complete
 
 
 async def fetch_channel_public_playlists(
@@ -1427,18 +1403,20 @@ async def fetch_channel_public_playlists(
 
     cap = max(1, min(int(max_playlists), 150))
     api_key = os.environ.get("YOUTUBE_API_KEY", "").strip()
-    cache_key = ("api" if api_key else "scrape", ref["canonical_url"].lower(), cap)
+    url = ref["canonical_url"]  # channel IDs are case-sensitive; handles and names are not
+    cache_key = ("api" if api_key else "scrape", url if ref["kind"] == "channel_id" else url.lower(), cap)
     cached = _CHANNEL_PLAYLISTS_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
     async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
         if api_key:
-            result = await _fetch_channel_public_playlists_api(ref, api_key, client, cap)
+            result, complete = await _fetch_channel_public_playlists_api(ref, api_key, client, cap)
         else:
-            result = await _fetch_channel_public_playlists_scrape(ref, client, cap)
+            result, complete = await _fetch_channel_public_playlists_scrape(ref, client, cap)
 
-    _CHANNEL_PLAYLISTS_CACHE.set(cache_key, result)
+    if complete and result["playlists"]:  # an empty list may be fixed by the owner right away
+        _CHANNEL_PLAYLISTS_CACHE.set(cache_key, result)
     return result
 
 
@@ -1562,12 +1540,15 @@ async def inspect_youtube_playlist_or_urls(
             if resp.status_code == 200:
                 data = _extract_yt_initial_data(resp.text)
                 if data:
-                    meta = data.get("metadata", {}).get("playlistMetadataRenderer", {})
-                    playlist_title = _clean_text(meta.get("title"))
-                    playlist_description = meta.get("description") or ""
-                    if not isinstance(playlist_description, str):
-                        playlist_description = ""
-                    raw_tracks = _extract_playlist_items_from_initial_data(data)
+                    try:  # odd shapes (e.g. "metadata": null) fall through to the videoId scan below
+                        meta = data.get("metadata", {}).get("playlistMetadataRenderer", {})
+                        playlist_title = _clean_text(meta.get("title"))
+                        playlist_description = meta.get("description") or ""
+                        if not isinstance(playlist_description, str):
+                            playlist_description = ""
+                        raw_tracks = _extract_playlist_items_from_initial_data(data)
+                    except (AttributeError, TypeError, KeyError):
+                        raw_tracks = []
 
                 if not raw_tracks:
                     seen_ids = set()
