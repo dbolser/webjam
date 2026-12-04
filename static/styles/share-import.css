@@ -135,6 +135,26 @@
 .sh-import-meta { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: var(--fs-xs); color: var(--ink-3); }
 .sh-import-item.is-off .sh-import-title { color: var(--ink-3); }
 .sh-why { color: var(--ink-2); }
+.sh-channel-filter { height: 34px; font-size: var(--fs-sm); }
+.sh-channel-btn {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: var(--sp-3);
+  min-height: 44px;
+  padding: 6px var(--sp-1);
+  text-align: left;
+  transition: background-color var(--dur-1) var(--ease);
+}
+.sh-channel-btn:hover:not([disabled]) { background: var(--surface-2); }
+.sh-channel-btn[disabled] { opacity: .6; cursor: default; }
+.sh-thumb-empty {
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.sh-channel-go { font-size: var(--fs-xs); color: var(--ink-3); white-space: nowrap; }
 .sh-dest .sh-radio { padding: 4px 0; }
 
 /* --- crate panel additions ----------------------------------------------- */

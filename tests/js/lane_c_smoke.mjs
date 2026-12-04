@@ -49,20 +49,21 @@ for (const n of ['topbar.account', 'home.top', 'playlist.actions', 'playlist.men
   'crate.row.menu', 'auth.required', 'share.open', 'import.open']) {
   assert.ok(slots.has(n), `slot ${n} is registered`);
 }
-for (const a of ['import-open', 'share-open', 'share-copy', 'share-text', 'crate-unload', 'crate-unload-to',
+for (const a of ['import-open', 'import-channel-pick', 'import-channel-filter', 'share-open', 'share-copy', 'share-text', 'crate-unload', 'crate-unload-to',
   'crate-promote', 'crate-promote-submit', 'crate-clear-unloaded', 'crate-fold', 'account-menu', 'handle-save',
   'handle-keep', 'persona-create', 'signout']) {
   assert.ok(actions.hasAction(a), `action ${a}`);
 }
 assert.equal(keys.listKeys().filter((k) => k.combo === 's').length, 1, 'S shares');
 
-// Paste detection: links and ids yes, free text no.
+// Paste detection: links (including channels) and ids yes, free text and bare @mentions no.
 const { looksPasteable } = await mod('import/paste-to-crate.js');
 for (const t of ['https://youtu.be/c_56qQqxvm4?t=3', 'http://localhost:8000/p/2?track=4', '/t/c_56qQqxvm4',
-  'c_56qQqxvm4 TNsSBhl_2LI', 'PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG']) {
+  'c_56qQqxvm4 TNsSBhl_2LI', 'PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG',
+  'https://www.youtube.com/@KEXP', 'https://www.youtube.com/channel/UC3I2GFN_F8WudD_2jUZbojA/playlists']) {
   assert.ok(looksPasteable({ text: t }), t);
 }
-for (const t of ['really interesting information about programming', 'hello world', '']) {
+for (const t of ['really interesting information about programming', 'Hey @KEXP check this', 'hello world', '']) {
   assert.ok(!looksPasteable({ text: t }), t);
 }
 assert.ok(looksPasteable({ json: { webjam: 1, items: [] } }));

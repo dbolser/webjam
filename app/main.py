@@ -109,7 +109,7 @@ COMMENTS_PAGE_SIZE = 50
 RATE_LIMITS: Dict[str, Tuple[float, float]] = {
     # Only searches that miss the cache are charged (auto-migrate repeats queries).
     "search": (30, 30 / 60),
-    "inspect": (6, 6 / 60),
+    "inspect": (12, 12 / 60),
     "add": (30, 30 / 60),
     "comment": (10, 5 / 60),
     "like": (60, 1.0),

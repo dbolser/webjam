@@ -79,7 +79,7 @@ export async function pasteIntoCrate({ json = null, html = '', text = '' } = {})
     }
   }
 
-  const ytList = pointers.find((p) => p && p.type === 'youtube_playlist' && p.source_input);
+  const ytImport = pointers.find((p) => p && (p.type === 'youtube_playlist' || p.type === 'youtube_channel') && p.source_input);
   let out = null;
   if (items.length) {
     out = await insertIntoCrate(items);
@@ -87,11 +87,11 @@ export async function pasteIntoCrate({ json = null, html = '', text = '' } = {})
       const miss = unresolved.length ? ` · ${plural(unresolved.length, 'link')} not found` : '';
       undoToast(`${out.added === 1 ? 'Added to your crate' : `Added ${out.added} tracks to your crate`}${miss}`, { groupId: out.groupId });
     }
-  } else if (unresolved.length && !ytList) {
+  } else if (unresolved.length && !ytImport) {
     const gone = unresolved.every((u) => u && u.reason === 'not_found');
     toast.show(gone ? 'Nothing to add: that link is private or gone.' : 'YouTube did not answer; try that paste again.');
   }
-  if (ytList) openImport({ source: ytList.source_input, target: 'crate', autoInspect: true });
+  if (ytImport) openImport({ source: ytImport.source_input, target: 'crate', autoInspect: true });
   return out;
 }
 

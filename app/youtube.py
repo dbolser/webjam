@@ -43,6 +43,25 @@ _ID_PATH_PREFIXES = frozenset({"embed", "v", "shorts"})
 
 PLAYLIST_URL_PARAM_PATTERN = re.compile(r'[?&]list=([A-Za-z0-9_-]{10,})')
 RAW_PLAYLIST_ID_PATTERN = re.compile(r'^(?:PL|OLAK5uy_|UU|FL|RD)[A-Za-z0-9_-]{8,}$')
+_CHANNEL_ID_PATTERN = re.compile(r'^UC[A-Za-z0-9_-]{16,40}$')
+_CHANNEL_PLAYLIST_ID_PATTERN = re.compile(r'^[A-Za-z0-9_-]{8,64}$')
+_BARE_HANDLE_PATTERN = re.compile(r'^@[A-Za-z0-9._-]{3,100}$')
+_HANDLE_TOKEN_PATTERN = re.compile(r'^@[^\s/?#\\<>"\'\x00-\x1f]{2,100}$')
+_SAFE_CHANNEL_SLUG_PATTERN = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
+_CHANNEL_TAB_SLUGS = frozenset({
+    "playlists", "featured", "videos", "shorts", "streams", "live",
+    "podcasts", "releases", "community", "posts", "channels", "about", "search",
+})
+_NON_CHANNEL_ROOT_PATHS = frozenset({
+    "watch", "playlist", "embed", "v", "shorts", "live", "clip", "results", "feed",
+    "gaming", "music", "podcasts", "news", "sports", "learning", "fashion", "movies",
+    "storefronts", "premium", "red", "tv", "kids", "creators", "about", "ads",
+    "howyoutubeworks", "t", "account", "channel", "c", "user", "oembed",
+    "attribution_link", "redirect", "post", "hashtag", "verify_age",
+    "supported_browsers", "signin", "logout", "oops", "404", "error",
+    "favicon.ico", "robots.txt", "sitemap.xml", "youtubei", "api",
+    "iframe_api", "player_api", "paid_memberships", "reporthistory",
+})
 
 # ---------------------------------------------------------------------------
 # Outbound request headers
@@ -68,6 +87,9 @@ DEFAULT_HEADERS = {
 
 YOUTUBE_API_SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
 YOUTUBE_API_VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos"
+YOUTUBE_API_CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels"
+YOUTUBE_API_PLAYLISTS_URL = "https://www.googleapis.com/youtube/v3/playlists"
+YOUTUBE_BROWSE_URL = "https://www.youtube.com/youtubei/v1/browse"
 YOUTUBE_OEMBED_URL = "https://www.youtube.com/oembed"
 _THUMBNAIL_PREFIX = "https://i.ytimg.com/"
 
@@ -79,6 +101,9 @@ EMBED_NEGATIVE_CACHE_TTL_SECONDS = 60 * 60
 EMBED_CACHE_MAX_ENTRIES = 5000
 SEARCH_CACHE_TTL_SECONDS = 60 * 60
 SEARCH_CACHE_MAX_ENTRIES = 500
+CHANNEL_CACHE_TTL_SECONDS = 10 * 60
+CHANNEL_CACHE_MAX_ENTRIES = 200
+MAX_CHANNEL_PLAYLISTS = 100
 MAX_CONCURRENT_OUTBOUND = 4
 
 
@@ -120,6 +145,8 @@ class _TTLCache:
 _EMBED_CACHE = _TTLCache(EMBED_CACHE_TTL_SECONDS, EMBED_CACHE_MAX_ENTRIES)
 # (mode, query, max_results) -> list of result dicts
 _SEARCH_CACHE = _TTLCache(SEARCH_CACHE_TTL_SECONDS, SEARCH_CACHE_MAX_ENTRIES)
+# (mode, canonical_channel_key, max_playlists) -> channel playlists payload
+_CHANNEL_PLAYLISTS_CACHE = _TTLCache(CHANNEL_CACHE_TTL_SECONDS, CHANNEL_CACHE_MAX_ENTRIES)
 
 # One semaphore per event loop (asyncio primitives must not cross loops, and the
 # test client / lifespan may run several loops over the process lifetime).
@@ -141,6 +168,7 @@ def clear_youtube_caches() -> None:
     """Drop all cached YouTube lookups (used by tests)."""
     _EMBED_CACHE.clear()
     _SEARCH_CACHE.clear()
+    _CHANNEL_PLAYLISTS_CACHE.clear()
     _search_budget.update(day="", used=0)
 
 
@@ -172,6 +200,20 @@ def _safe_thumbnail(url: Any, video_id: str) -> str:
     if isinstance(url, str) and url.startswith(_THUMBNAIL_PREFIX) and len(url) <= MAX_URL_TOKEN_CHARS:
         return url
     return _default_thumbnail(video_id)
+
+
+def _safe_playlist_thumbnail(url: Any, fallback_video_id: str = "") -> str:
+    if isinstance(url, str) and len(url) <= MAX_URL_TOKEN_CHARS:
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme.lower() == "https" and (host == "ytimg.com" or host.endswith(".ytimg.com")):
+                return url
+        except ValueError:
+            pass
+    if is_valid_video_id(fallback_video_id):
+        return _default_thumbnail(fallback_video_id)
+    return ""
 
 
 def _default_thumbnail(video_id: str) -> str:
@@ -737,6 +779,160 @@ def extract_playlist_id(text: str) -> Optional[str]:
     return None
 
 
+def _parse_youtube_channel_url(token: str) -> Optional[Dict[str, str]]:
+    """
+    Parse one YouTube channel URL token with urllib.parse (no backtracking regex).
+    Supports:
+      - youtube.com/@handle[/playlists|...]
+      - youtube.com/channel/UC...[/playlists|...]
+      - youtube.com/c/<slug>[/playlists|...]
+      - youtube.com/user/<name>[/playlists|...]
+      - legacy custom URLs: youtube.com/<slug>[/playlists|...]
+    on youtube.com, www., m., music. hosts. Returns {kind, value, playlists_path, canonical_url} or None.
+    """
+    if not isinstance(token, str) or not token or len(token) > MAX_URL_TOKEN_CHARS:
+        return None
+    low = token.lower()
+    if "://" in token:
+        url_str = token
+    elif low.startswith(("youtube.com/", "www.youtube.com/", "m.youtube.com/", "music.youtube.com/")):
+        url_str = f"https://{token}"
+    else:
+        return None
+
+    try:
+        parsed = urllib.parse.urlsplit(url_str)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None
+        host = (parsed.hostname or "").lower()
+        if host not in _YOUTUBE_HOSTS:
+            return None
+        qs = urllib.parse.parse_qs(parsed.query, max_num_fields=50)
+    except ValueError:
+        return None
+
+    if "v" in qs or "list" in qs:
+        return None
+
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    if not segments:
+        return None
+
+    first_raw = urllib.parse.unquote(segments[0]).strip()
+    first_low = first_raw.lower()
+
+    if first_raw.startswith("@"):
+        if len(segments) > 2:
+            return None
+        if len(segments) == 2 and urllib.parse.unquote(segments[1]).strip().lower() not in _CHANNEL_TAB_SLUGS:
+            return None
+        if not _HANDLE_TOKEN_PATTERN.fullmatch(first_raw):
+            return None
+        encoded = urllib.parse.quote(first_raw, safe="@._-")
+        return {
+            "kind": "handle",
+            "value": first_raw,
+            "playlists_path": f"/{encoded}/playlists",
+            "canonical_url": f"https://www.youtube.com/{encoded}",
+        }
+
+    if first_low == "channel":
+        if len(segments) not in (2, 3):
+            return None
+        if len(segments) == 3 and urllib.parse.unquote(segments[2]).strip().lower() not in _CHANNEL_TAB_SLUGS:
+            return None
+        cid = urllib.parse.unquote(segments[1]).strip()
+        if not _CHANNEL_ID_PATTERN.fullmatch(cid):
+            return None
+        return {
+            "kind": "channel_id",
+            "value": cid,
+            "playlists_path": f"/channel/{cid}/playlists",
+            "canonical_url": f"https://www.youtube.com/channel/{cid}",
+        }
+
+    if first_low in ("c", "user"):
+        if len(segments) not in (2, 3):
+            return None
+        if len(segments) == 3 and urllib.parse.unquote(segments[2]).strip().lower() not in _CHANNEL_TAB_SLUGS:
+            return None
+        slug = urllib.parse.unquote(segments[1]).strip()
+        if not _SAFE_CHANNEL_SLUG_PATTERN.fullmatch(slug):
+            return None
+        encoded = urllib.parse.quote(slug, safe="._-")
+        return {
+            "kind": "user" if first_low == "user" else "custom",
+            "value": slug,
+            "playlists_path": f"/{first_low}/{encoded}/playlists",
+            "canonical_url": f"https://www.youtube.com/{first_low}/{encoded}",
+        }
+
+    # Legacy custom channel URL: youtube.com/<slug>[/<tab>]
+    if len(segments) > 2:
+        return None
+    if len(segments) == 2 and urllib.parse.unquote(segments[1]).strip().lower() not in _CHANNEL_TAB_SLUGS:
+        return None
+    if first_low in _NON_CHANNEL_ROOT_PATHS:
+        return None
+    if first_low.endswith((".html", ".php", ".xml", ".txt", ".json", ".ico", ".js", ".css")):
+        return None
+    if len(first_raw) < 2 or not _SAFE_CHANNEL_SLUG_PATTERN.fullmatch(first_raw):
+        return None
+    if RAW_PLAYLIST_ID_PATTERN.match(first_raw):
+        return None
+    encoded = urllib.parse.quote(first_raw, safe="._-")
+    return {
+        "kind": "custom",
+        "value": first_raw,
+        "playlists_path": f"/{encoded}/playlists",
+        "canonical_url": f"https://www.youtube.com/{encoded}",
+    }
+
+
+def extract_channel_ref(text: str) -> Optional[Dict[str, str]]:
+    """
+    Extract a single YouTube channel reference from a YouTube channel URL
+    (or bare @handle / UC... channel ID). Returns None for playlists, videos,
+    or multi-line inputs. Runs in linear time.
+    """
+    if not text or not isinstance(text, str):
+        return None
+    s = text[:MAX_PARSE_CHARS].strip()
+    if not s:
+        return None
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if len(lines) != 1:
+        return None
+    line = lines[0]
+    if len(line) > MAX_URL_TOKEN_CHARS:
+        return None
+    if RAW_PLAYLIST_ID_PATTERN.match(line) or extract_playlist_id(line):
+        return None
+
+    parsed = _parse_youtube_channel_url(line)
+    if parsed:
+        return parsed
+
+    if _BARE_HANDLE_PATTERN.fullmatch(line):
+        encoded = urllib.parse.quote(line, safe="@._-")
+        return {
+            "kind": "handle",
+            "value": line,
+            "playlists_path": f"/{encoded}/playlists",
+            "canonical_url": f"https://www.youtube.com/{encoded}",
+        }
+
+    if _CHANNEL_ID_PATTERN.fullmatch(line):
+        return {
+            "kind": "channel_id",
+            "value": line,
+            "playlists_path": f"/channel/{line}/playlists",
+            "canonical_url": f"https://www.youtube.com/channel/{line}",
+        }
+
+    return None
+
+
 # `remastered[^)\]]*` swallows everything up to the closing bracket and is atomic, so it
 # never overlaps with the `\s*` that follows (the old `remastered.*?\s*` was quadratic).
 _MIGRATION_NOISE_PATTERN = re.compile(
@@ -758,6 +954,492 @@ def clean_migration_query(title: str, channel_title: str = "") -> str:
         if ch_clean and ch_clean.lower() not in cleaned.lower():
             return f"{ch_clean} - {cleaned}"
     return cleaned or title
+
+
+def _extract_yt_initial_data(html_text: str) -> Optional[Dict[str, Any]]:
+    """Safely parse ytInitialData JSON from YouTube HTML in linear time."""
+    if not html_text:
+        return None
+    for marker in ("var ytInitialData = ", "var ytInitialData=", 'window["ytInitialData"] = '):
+        idx = html_text.find(marker)
+        if idx < 0:
+            continue
+        start = html_text.find("{", idx + len(marker))
+        if start < 0 or start - (idx + len(marker)) > 16:
+            continue
+        end = html_text.find(";</script>", start)
+        if end > start:
+            try:
+                data = json.loads(html_text[start:end])
+                if isinstance(data, dict):
+                    return data
+            except ValueError:
+                pass
+        try:
+            data, _ = json.JSONDecoder().raw_decode(html_text, start)
+            if isinstance(data, dict):
+                return data
+        except ValueError:
+            pass
+    return None
+
+
+def _extract_ytcfg_values(html_text: str) -> Tuple[str, str]:
+    api_key = ""
+    client_ver = "2.20250101.00.00"
+    m_key = re.search(r'"INNERTUBE_API_KEY"\s*:\s*"([A-Za-z0-9_-]{10,120})"', html_text)
+    if m_key:
+        api_key = m_key.group(1)
+    m_ver = re.search(r'"(?:INNERTUBE_CLIENT_VERSION|clientVersion)"\s*:\s*"([0-9.]{3,32})"', html_text)
+    if m_ver:
+        client_ver = m_ver.group(1)
+    return api_key, client_ver
+
+
+def _text_from_runs_or_simple(val: Any) -> str:
+    if isinstance(val, str):
+        return val
+    if not isinstance(val, dict):
+        return ""
+    if isinstance(val.get("content"), str):
+        return val["content"]
+    if isinstance(val.get("simpleText"), str):
+        return val["simpleText"]
+    runs = val.get("runs")
+    if isinstance(runs, list):
+        return "".join(r.get("text", "") for r in runs if isinstance(r, dict))
+    return ""
+
+
+def _parse_video_count_text(val: Any) -> Optional[int]:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return val
+    txt = _text_from_runs_or_simple(val).strip()
+    if not txt:
+        return None
+    if "no video" in txt.lower():
+        return 0
+    m = re.search(r"(\d[\d,]*)", txt)
+    if not m:
+        return None
+    try:
+        return int(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _pick_thumbnail_from_sources(sources: Any) -> str:
+    if not isinstance(sources, list):
+        return ""
+    # Prefer the largest valid .ytimg.com source URL.
+    for src in reversed(sources):
+        if isinstance(src, dict):
+            url = _safe_playlist_thumbnail(src.get("url"))
+            if url:
+                return url
+    return ""
+
+
+def _find_playlists_tab_root(data: Dict[str, Any]) -> Any:
+    for key in ("twoColumnBrowseResultsRenderer", "singleColumnBrowseResultsRenderer"):
+        tabs = (data.get("contents") or {}).get(key, {}).get("tabs")
+        if isinstance(tabs, list) and tabs:
+            for tab in tabs:
+                tr = tab.get("tabRenderer") if isinstance(tab, dict) else None
+                if isinstance(tr, dict) and tr.get("selected"):
+                    return tr.get("content", tr)
+            for tab in tabs:
+                tr = tab.get("tabRenderer") if isinstance(tab, dict) else None
+                if isinstance(tr, dict):
+                    ep_url = (
+                        (tr.get("endpoint") or {}).get("commandMetadata", {}).get("webCommandMetadata", {}).get("url", "")
+                    )
+                    if ep_url.endswith("/playlists") or (tr.get("title") or "").lower() == "playlists":
+                        return tr.get("content", tr)
+    return data
+
+
+def _extract_channel_playlists_from_initial_data(data: Any) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """
+    Walk YouTube's ytInitialData (or /youtubei/v1/browse continuation JSON)
+    and return (public_playlists, next_continuation_token).
+    Supports modern `lockupViewModel` as well as `gridPlaylistRenderer` and
+    classic `playlistRenderer`.
+    """
+    playlists: List[Dict[str, Any]] = []
+    seen = set()
+    continuation_token: Optional[str] = None
+    root = _find_playlists_tab_root(data) if isinstance(data, dict) else data
+
+    def add_playlist(
+        pid: Any,
+        title: str,
+        item_count: Optional[int],
+        thumb_url: str,
+        fallback_vid: str = "",
+    ) -> None:
+        if not isinstance(pid, str) or not _CHANNEL_PLAYLIST_ID_PATTERN.fullmatch(pid):
+            return
+        if pid in seen:
+            return
+        seen.add(pid)
+        safe_thumb = _safe_playlist_thumbnail(thumb_url, fallback_vid)
+        playlists.append(
+            {
+                "id": pid,
+                "title": _clean_text(title) or f"Playlist ({pid})",
+                "item_count": item_count,
+                "thumbnail_url": safe_thumb,
+                "url": "https://www.youtube.com/playlist?" + urllib.parse.urlencode({"list": pid}),
+            }
+        )
+
+    def walk(node: Any) -> None:
+        nonlocal continuation_token
+        if isinstance(node, dict):
+            if "lockupViewModel" in node and isinstance(node["lockupViewModel"], dict):
+                lvm = node["lockupViewModel"]
+                ctype = str(lvm.get("contentType") or "")
+                pid = lvm.get("contentId")
+                if (not ctype and isinstance(pid, str) and pid.startswith(("PL", "OLAK5uy_"))) or (
+                    "PLAYLIST" in ctype
+                ):
+                    meta_vm = (lvm.get("metadata") or {}).get("lockupMetadataViewModel") or {}
+                    title = _text_from_runs_or_simple(meta_vm.get("title"))
+                    content_img = lvm.get("contentImage") or {}
+                    thumb_vm = (
+                        (content_img.get("collectionThumbnailViewModel") or {}).get("primaryThumbnail") or content_img
+                    ).get("thumbnailViewModel") or {}
+                    sources = (thumb_vm.get("image") or {}).get("sources")
+                    thumb_url = _pick_thumbnail_from_sources(sources)
+
+                    fallback_vid = ""
+                    watch_ep = (
+                        ((lvm.get("itemPlayback") or {}).get("inlinePlayerData") or {})
+                        .get("onSelect", {})
+                        .get("innertubeCommand", {})
+                        .get("watchEndpoint")
+                    )
+                    if not isinstance(watch_ep, dict):
+                        watch_ep = (
+                            ((lvm.get("rendererContext") or {}).get("commandContext") or {})
+                            .get("onTap", {})
+                            .get("innertubeCommand", {})
+                            .get("watchEndpoint")
+                        )
+                    if isinstance(watch_ep, dict) and is_valid_video_id(watch_ep.get("videoId")):
+                        fallback_vid = watch_ep["videoId"]
+
+                    item_count: Optional[int] = None
+                    for ov in thumb_vm.get("overlays") or []:
+                        if not isinstance(ov, dict):
+                            continue
+                        badges = (ov.get("thumbnailOverlayBadgeViewModel") or {}).get("thumbnailBadges") or []
+                        for badge in badges:
+                            bvm = badge.get("thumbnailBadgeViewModel") if isinstance(badge, dict) else None
+                            if isinstance(bvm, dict) and bvm.get("text"):
+                                parsed_cnt = _parse_video_count_text(bvm.get("text"))
+                                if parsed_cnt is not None:
+                                    item_count = parsed_cnt
+                                    break
+                        if item_count is not None:
+                            break
+
+                    add_playlist(pid, title, item_count, thumb_url, fallback_vid)
+                    return
+
+            if "gridPlaylistRenderer" in node and isinstance(node["gridPlaylistRenderer"], dict):
+                gpr = node["gridPlaylistRenderer"]
+                pid = gpr.get("playlistId")
+                title = _text_from_runs_or_simple(gpr.get("title"))
+                cnt = _parse_video_count_text(gpr.get("videoCountText"))
+                if cnt is None:
+                    cnt = _parse_video_count_text(gpr.get("videoCountShortText"))
+                sources = (gpr.get("thumbnail") or {}).get("thumbnails")
+                thumb_url = _pick_thumbnail_from_sources(sources)
+                add_playlist(pid, title, cnt, thumb_url)
+                return
+
+            if "playlistRenderer" in node and isinstance(node["playlistRenderer"], dict):
+                pr = node["playlistRenderer"]
+                pid = pr.get("playlistId")
+                title = _text_from_runs_or_simple(pr.get("title"))
+                cnt = _parse_video_count_text(pr.get("videoCount"))
+                if cnt is None:
+                    cnt = _parse_video_count_text(pr.get("videoCountText"))
+                thumb_url = ""
+                for th_entry in pr.get("thumbnails") or []:
+                    if isinstance(th_entry, dict):
+                        thumb_url = _pick_thumbnail_from_sources(th_entry.get("thumbnails"))
+                        if thumb_url:
+                            break
+                if not thumb_url:
+                    thumb_url = _pick_thumbnail_from_sources((pr.get("thumbnail") or {}).get("thumbnails"))
+                add_playlist(pid, title, cnt, thumb_url)
+                return
+
+            if "continuationCommand" in node and isinstance(node["continuationCommand"], dict):
+                tok = node["continuationCommand"].get("token")
+                if isinstance(tok, str) and 0 < len(tok) <= MAX_URL_TOKEN_CHARS:
+                    continuation_token = tok
+
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for elem in node:
+                walk(elem)
+
+    walk(root)
+    return playlists, continuation_token
+
+
+def _channel_error_from_initial_data(data: Dict[str, Any]) -> bool:
+    for alert in data.get("alerts") or []:
+        ar = alert.get("alertRenderer") if isinstance(alert, dict) else None
+        if isinstance(ar, dict) and str(ar.get("type") or "").upper() == "ERROR":
+            return True
+    return False
+
+
+async def _fetch_channel_public_playlists_api(
+    ref: Dict[str, str],
+    api_key: str,
+    client: httpx.AsyncClient,
+    max_playlists: int,
+) -> Dict[str, Any]:
+    """Fetch a channel's public playlists via the YouTube Data API v3 (honest API_HEADERS)."""
+    sem = _outbound_semaphore()
+
+    async def lookup_channel(params: Dict[str, str]) -> Optional[Dict[str, Any]]:
+        try:
+            async with sem:
+                resp = await client.get(
+                    YOUTUBE_API_CHANNELS_URL,
+                    params={**params, "part": "snippet", "key": api_key},
+                    headers=API_HEADERS,
+                )
+        except httpx.HTTPError as exc:
+            logger.warning("YouTube Data API channels.list failed: %s", type(exc).__name__)
+            raise httpx.HTTPError("YouTube could not be reached") from None
+
+        if resp.status_code == 200:
+            items = resp.json().get("items") or []
+            return items[0] if items and isinstance(items[0], dict) else None
+        logger.warning("YouTube Data API channels.list failed with HTTP %s", resp.status_code)
+        if resp.status_code in (429, 500, 502, 503, 504):
+            raise httpx.HTTPError("YouTube returned a temporary error")
+        raise ValueError("YouTube did not return that channel's playlists right now.")
+
+    channel_item: Optional[Dict[str, Any]] = None
+    kind, val = ref["kind"], ref["value"]
+    if kind == "channel_id":
+        channel_item = await lookup_channel({"id": val})
+    elif kind == "handle":
+        channel_item = await lookup_channel({"forHandle": val})
+    elif kind == "user":
+        channel_item = await lookup_channel({"forUsername": val})
+        if channel_item is None:
+            channel_item = await lookup_channel({"forHandle": f"@{val}"})
+    else:
+        channel_item = await lookup_channel({"forHandle": f"@{val}"})
+        if channel_item is None:
+            channel_item = await lookup_channel({"forUsername": val})
+
+    if not channel_item or not isinstance(channel_item.get("id"), str):
+        raise ValueError("Could not find that YouTube channel. Check the link and try again.")
+
+    channel_id = channel_item["id"]
+    snippet = channel_item.get("snippet") or {}
+    channel_title = _clean_text(snippet.get("title")) or val
+    channel_url = (
+        f"https://www.youtube.com/channel/{urllib.parse.quote(channel_id, safe='')}"
+        if kind != "handle"
+        else ref["canonical_url"]
+    )
+
+    playlists: List[Dict[str, Any]] = []
+    seen = set()
+    page_token = ""
+    for _ in range(3):
+        remaining = max_playlists - len(playlists)
+        if remaining <= 0:
+            break
+        params: Dict[str, str] = {
+            "part": "snippet,contentDetails,status",
+            "channelId": channel_id,
+            "maxResults": str(min(50, remaining)),
+            "key": api_key,
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        try:
+            async with sem:
+                resp = await client.get(YOUTUBE_API_PLAYLISTS_URL, params=params, headers=API_HEADERS)
+        except httpx.HTTPError as exc:
+            logger.warning("YouTube Data API playlists.list failed: %s", type(exc).__name__)
+            if playlists:
+                break
+            raise httpx.HTTPError("YouTube could not be reached") from None
+
+        if resp.status_code != 200:
+            logger.warning("YouTube Data API playlists.list failed with HTTP %s", resp.status_code)
+            if playlists:
+                break
+            if resp.status_code in (429, 500, 502, 503, 504):
+                raise httpx.HTTPError("YouTube returned a temporary error")
+            raise ValueError("YouTube did not return that channel's playlists right now.")
+
+        payload = resp.json()
+        for item in payload.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            pid = item.get("id")
+            if not isinstance(pid, str) or not _CHANNEL_PLAYLIST_ID_PATTERN.fullmatch(pid) or pid in seen:
+                continue
+            privacy = (item.get("status") or {}).get("privacyStatus", "public")
+            if privacy and privacy != "public":
+                continue
+            seen.add(pid)
+            psnip = item.get("snippet") or {}
+            details = item.get("contentDetails") or {}
+            thumbs = psnip.get("thumbnails") or {}
+            raw_thumb = ""
+            for size in ("high", "medium", "standard", "default"):
+                t = thumbs.get(size)
+                if isinstance(t, dict) and t.get("url"):
+                    raw_thumb = t["url"]
+                    break
+            raw_count = details.get("itemCount")
+            item_count = int(raw_count) if isinstance(raw_count, int) and raw_count >= 0 else None
+            playlists.append(
+                {
+                    "id": pid,
+                    "title": _clean_text(psnip.get("title")) or f"Playlist ({pid})",
+                    "item_count": item_count,
+                    "thumbnail_url": _safe_playlist_thumbnail(raw_thumb),
+                    "url": "https://www.youtube.com/playlist?" + urllib.parse.urlencode({"list": pid}),
+                }
+            )
+        page_token = payload.get("nextPageToken") or ""
+        if not page_token:
+            break
+
+    return {
+        "channel_id": channel_id,
+        "channel_title": channel_title,
+        "channel_url": channel_url,
+        "playlists": playlists[:max_playlists],
+    }
+
+
+async def _fetch_channel_public_playlists_scrape(
+    ref: Dict[str, str],
+    client: httpx.AsyncClient,
+    max_playlists: int,
+) -> Dict[str, Any]:
+    """Fetch public playlists by loading https://www.youtube.com/<channel>/playlists HTML."""
+    url = f"https://www.youtube.com{ref['playlists_path']}"
+    async with _outbound_semaphore():
+        resp = await client.get(url, headers=DEFAULT_HEADERS)
+
+    if resp.status_code == 404:
+        raise ValueError("Could not find that YouTube channel. Check the link and try again.")
+    if resp.status_code == 429 or resp.status_code >= 500:
+        raise httpx.HTTPError(f"YouTube returned HTTP {resp.status_code}")
+    if resp.status_code != 200:
+        raise ValueError("Could not find that YouTube channel. Check the link and try again.")
+
+    data = _extract_yt_initial_data(resp.text)
+    if not data:
+        raise ValueError("Could not read playlists from that YouTube channel.")
+
+    if _channel_error_from_initial_data(data):
+        raise ValueError("Could not find that YouTube channel. Check the link and try again.")
+
+    meta = (data.get("metadata") or {}).get("channelMetadataRenderer") or {}
+    header = data.get("header") or {}
+    header_title = (
+        (header.get("pageHeaderRenderer") or {}).get("pageTitle")
+        or (header.get("c4TabbedHeaderRenderer") or {}).get("title")
+        or ""
+    )
+    channel_title = _clean_text(meta.get("title")) or _clean_text(header_title)
+    channel_id = meta.get("externalId") if isinstance(meta.get("externalId"), str) else ""
+
+    playlists, continuation = _extract_channel_playlists_from_initial_data(data)
+
+    if not channel_title and not channel_id and not playlists:
+        raise ValueError("Could not find that YouTube channel. Check the link and try again.")
+
+    # Paginate additional public playlists if the page supplied an InnerTube continuation.
+    if continuation and len(playlists) < max_playlists:
+        innertube_key, client_ver = _extract_ytcfg_values(resp.text)
+        seen = {p["id"] for p in playlists}
+        pages = 0
+        while continuation and innertube_key and len(playlists) < max_playlists and pages < 3:
+            pages += 1
+            try:
+                async with _outbound_semaphore():
+                    c_resp = await client.post(
+                        YOUTUBE_BROWSE_URL,
+                        params={"key": innertube_key},
+                        headers={**DEFAULT_HEADERS, "Content-Type": "application/json"},
+                        json={
+                            "context": {"client": {"clientName": "WEB", "clientVersion": client_ver}},
+                            "continuation": continuation,
+                        },
+                    )
+                if c_resp.status_code != 200:
+                    break
+                c_data = c_resp.json()
+                more, continuation = _extract_channel_playlists_from_initial_data(c_data)
+                added_any = False
+                for pl in more:
+                    if pl["id"] not in seen:
+                        seen.add(pl["id"])
+                        playlists.append(pl)
+                        added_any = True
+                if not added_any:
+                    break
+            except Exception:
+                break
+
+    channel_url = ref["canonical_url"]
+    if _CHANNEL_ID_PATTERN.fullmatch(channel_id) and ref["kind"] == "channel_id":
+        channel_url = f"https://www.youtube.com/channel/{channel_id}"
+
+    return {
+        "channel_id": channel_id,
+        "channel_title": channel_title or ref["value"],
+        "channel_url": channel_url,
+        "playlists": playlists[:max_playlists],
+    }
+
+
+async def fetch_channel_public_playlists(
+    channel_input: str,
+    max_playlists: int = MAX_CHANNEL_PLAYLISTS,
+) -> Dict[str, Any]:
+    """Resolve a YouTube channel link and return its public playlists."""
+    ref = extract_channel_ref(channel_input)
+    if not ref:
+        raise ValueError("Please provide a valid YouTube channel link.")
+
+    cap = max(1, min(int(max_playlists), 150))
+    api_key = os.environ.get("YOUTUBE_API_KEY", "").strip()
+    cache_key = ("api" if api_key else "scrape", ref["canonical_url"].lower(), cap)
+    cached = _CHANNEL_PLAYLISTS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+        if api_key:
+            result = await _fetch_channel_public_playlists_api(ref, api_key, client, cap)
+        else:
+            result = await _fetch_channel_public_playlists_scrape(ref, client, cap)
+
+    _CHANNEL_PLAYLISTS_CACHE.set(cache_key, result)
+    return result
 
 
 def _extract_playlist_items_from_initial_data(data: Any) -> List[Dict[str, Any]]:
@@ -835,18 +1517,39 @@ async def inspect_youtube_playlist_or_urls(
     source_input: str, max_tracks: int = 30
 ) -> Dict[str, Any]:
     """
-    Parse either a YouTube playlist URL/ID or a batch of YouTube video URLs/IDs,
-    verify embeddability for each track in parallel, and return a structured
-    inspection report ready for the Import & Migrate Song Wizard.
-
-    NOTE: the playlist branch scrapes youtube.com/playlist (legacy, replaced by
-    playlistItems.list in Phase 4).
+    Parse a YouTube playlist URL/ID, a YouTube channel link, or a batch of
+    YouTube video URLs/IDs:
+      - If a channel link is given, fetch and return its public playlists.
+      - Otherwise, verify embeddability for each track in parallel and return
+        an inspection report ready for the Import sheet.
     """
     raw = (source_input or "")[:MAX_PARSE_CHARS].strip()
     if not raw:
-        raise ValueError("Please provide a YouTube playlist URL, playlist ID, or list of video links.")
+        raise ValueError("Please provide a YouTube playlist URL, channel link, or list of video links.")
 
     playlist_id = extract_playlist_id(raw)
+    if not playlist_id:
+        channel_ref = extract_channel_ref(raw)
+        if channel_ref:
+            channel_data = await fetch_channel_public_playlists(raw)
+            playlists = channel_data.get("playlists") or []
+            if not playlists:
+                who = channel_data.get("channel_title") or channel_ref["value"]
+                raise ValueError(
+                    f"No public playlists were found for {who}. "
+                    "Make sure the channel has playlists set to Public."
+                )
+            return {
+                "source_type": "youtube_channel",
+                "channel_id": channel_data.get("channel_id") or "",
+                "channel_title": channel_data.get("channel_title") or channel_ref["value"],
+                "channel_url": channel_data.get("channel_url") or channel_ref["canonical_url"],
+                "title": channel_data.get("channel_title") or channel_ref["value"],
+                "total_playlists": len(playlists),
+                "playlists": playlists,
+                "tracks": [],
+            }
+
     playlist_title = ""
     playlist_description = ""
     raw_tracks: List[Dict[str, Any]] = []
@@ -857,18 +1560,14 @@ async def inspect_youtube_playlist_or_urls(
             async with _outbound_semaphore():
                 resp = await client.get(pl_url, headers=DEFAULT_HEADERS)
             if resp.status_code == 200:
-                m_init = re.search(r"var ytInitialData = (\{.*?\});</script>", resp.text)
-                if m_init:
-                    try:
-                        data = json.loads(m_init.group(1))
-                        meta = data.get("metadata", {}).get("playlistMetadataRenderer", {})
-                        playlist_title = _clean_text(meta.get("title"))
-                        playlist_description = meta.get("description") or ""
-                        if not isinstance(playlist_description, str):
-                            playlist_description = ""
-                        raw_tracks = _extract_playlist_items_from_initial_data(data)
-                    except Exception:
-                        pass
+                data = _extract_yt_initial_data(resp.text)
+                if data:
+                    meta = data.get("metadata", {}).get("playlistMetadataRenderer", {})
+                    playlist_title = _clean_text(meta.get("title"))
+                    playlist_description = meta.get("description") or ""
+                    if not isinstance(playlist_description, str):
+                        playlist_description = ""
+                    raw_tracks = _extract_playlist_items_from_initial_data(data)
 
                 if not raw_tracks:
                     seen_ids = set()
@@ -903,8 +1602,8 @@ async def inspect_youtube_playlist_or_urls(
 
         if not raw_tracks:
             raise ValueError(
-                "Could not find any public tracks in that YouTube playlist or link input. "
-                "Make sure the YouTube playlist visibility is Public or Unlisted."
+                "Could not find any public tracks in that YouTube playlist, channel, or link input. "
+                "Make sure the playlist visibility is Public or Unlisted."
             )
 
         capped_tracks = raw_tracks[: max(1, min(max_tracks, 50))]

@@ -113,6 +113,11 @@ def _playlist_pointer(list_id: str, source_input: str) -> Dict[str, Any]:
             "import_endpoint": IMPORT_ENDPOINT}
 
 
+def _channel_pointer(channel: Dict[str, str], source_input: str) -> Dict[str, Any]:
+    return {"type": "youtube_channel", "channel": channel["value"], "source_input": source_input,
+            "import_endpoint": IMPORT_ENDPOINT}
+
+
 def _row_ref(conn: sqlite3.Connection, track_id: Any, video_id: str, viewer: int) -> Optional[Dict[str, Any]]:
     try:
         tid = int(track_id)
@@ -280,6 +285,11 @@ async def resolve_paste(
             if list_id:
                 source("youtube_playlist")
                 pointers.append(_playlist_pointer(list_id, token))
+                continue
+            channel = youtube._parse_youtube_channel_url(token)
+            if channel:
+                source("youtube_channel")
+                pointers.append(_channel_pointer(channel, token))
         # Bare ids only when the whole paste is ids (separated by spaces / commas), and none of
         # them looks like a word: free text ("really interesting information") stays empty and
         # costs no lookups.

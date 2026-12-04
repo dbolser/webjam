@@ -79,6 +79,203 @@ class FakeYouTube:
         if host == "www.googleapis.com" and path == "/youtube/v3/videos":
             ids = request.url.params["id"].split(",")
             return httpx.Response(200, json={"items": [self.videos[i] for i in ids if i in self.videos]})
+        if host == "www.googleapis.com" and path == "/youtube/v3/channels":
+            if self.api_status != 200:
+                return httpx.Response(self.api_status, json={"error": {"message": "quotaExceeded"}})
+            handle = request.url.params.get("forHandle")
+            cid = request.url.params.get("id")
+            uname = request.url.params.get("forUsername")
+            if cid == "UC3I2GFN_F8WudD_2jUZbojA" or handle in ("@KEXP", "@kexp") or uname == "kexpradio":
+                return httpx.Response(200, json={"items": [{"id": "UC3I2GFN_F8WudD_2jUZbojA", "snippet": {"title": "KEXP"}}]})
+            if handle == "@empty":
+                return httpx.Response(200, json={"items": [{"id": "UC0000000000000000000000", "snippet": {"title": "Empty Chan"}}]})
+            return httpx.Response(200, json={"items": []})
+        if host == "www.googleapis.com" and path == "/youtube/v3/playlists":
+            if self.api_status != 200:
+                return httpx.Response(self.api_status, json={"error": {"message": "quotaExceeded"}})
+            cid = request.url.params.get("channelId")
+            if cid == "UC0000000000000000000000":
+                return httpx.Response(200, json={"items": []})
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "PL11111111111",
+                            "snippet": {
+                                "title": "Public API Mix",
+                                "thumbnails": {"high": {"url": f"https://i.ytimg.com/vi/{VID}/hqdefault.jpg"}},
+                            },
+                            "contentDetails": {"itemCount": 12},
+                            "status": {"privacyStatus": "public"},
+                        },
+                        {
+                            "id": "PL22222222222",
+                            "snippet": {
+                                "title": "Secret Mix",
+                                "thumbnails": {"high": {"url": "https://evil.example/thumb.jpg"}},
+                            },
+                            "contentDetails": {"itemCount": 4},
+                            "status": {"privacyStatus": "private"},
+                        },
+                        {
+                            "id": "PL33333333333",
+                            "snippet": {
+                                "title": "Untrusted Thumb Mix",
+                                "thumbnails": {"high": {"url": "https://evil.example/thumb.jpg"}},
+                            },
+                            "contentDetails": {"itemCount": 7},
+                            "status": {"privacyStatus": "public"},
+                        },
+                    ]
+                },
+            )
+        if host == "www.youtube.com" and path.startswith("/playlist"):
+            pl_id = request.url.params.get("list")
+            if pl_id == "PLVkZCaO56dXU":
+                init = {
+                    "metadata": {"playlistMetadataRenderer": {"title": "AXEAN Festival 2026", "description": "Live sessions"}},
+                    "contents": {
+                        "twoColumnBrowseResultsRenderer": {
+                            "tabs": [
+                                {
+                                    "tabRenderer": {
+                                        "selected": True,
+                                        "content": {
+                                            "sectionListRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "playlistVideoRenderer": {
+                                                            "videoId": VID,
+                                                            "title": {"runs": [{"text": "Track 1"}]},
+                                                            "shortBylineText": {"runs": [{"text": "Artist 1"}]},
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        },
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                }
+                return httpx.Response(200, text=f"<html><script>var ytInitialData = {json.dumps(init)};</script></html>")
+            return httpx.Response(404, text="not found")
+        if host == "www.youtube.com" and path.endswith("/playlists"):
+            if path in ("/@missing/playlists", "/c/missing/playlists"):
+                return httpx.Response(404, text="not found")
+            if path == "/channel/UC25uH5w1iX-7W0n9X_iX5wQ/playlists":
+                init = {
+                    "alerts": [{"alertRenderer": {"type": "ERROR", "text": {"simpleText": "This channel does not exist."}}}]
+                }
+                return httpx.Response(200, text=f"<html><script>var ytInitialData = {json.dumps(init)};</script></html>")
+            if path == "/@empty/playlists":
+                init = {
+                    "metadata": {"channelMetadataRenderer": {"title": "Empty Chan", "externalId": "UC0000000000000000000000"}},
+                    "contents": {"twoColumnBrowseResultsRenderer": {"tabs": [{"tabRenderer": {"title": "Playlists", "selected": True, "content": {}}}]}},
+                }
+                return httpx.Response(200, text=f"<html><script>var ytInitialData = {json.dumps(init)};</script></html>")
+            init = {
+                "metadata": {
+                    "channelMetadataRenderer": {
+                        "title": "KEXP",
+                        "externalId": "UC3I2GFN_F8WudD_2jUZbojA",
+                        "vanityChannelUrl": "http://www.youtube.com/@kexp",
+                    }
+                },
+                "contents": {
+                    "twoColumnBrowseResultsRenderer": {
+                        "tabs": [
+                            {"tabRenderer": {"title": "Home", "selected": False}},
+                            {
+                                "tabRenderer": {
+                                    "title": "Playlists",
+                                    "selected": True,
+                                    "content": {
+                                        "items": [
+                                            {
+                                                "lockupViewModel": {
+                                                    "contentId": "PLVkZCaO56dXU",
+                                                    "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                                                    "metadata": {"lockupMetadataViewModel": {"title": {"content": "AXEAN Festival 2026"}}},
+                                                    "contentImage": {
+                                                        "collectionThumbnailViewModel": {
+                                                            "primaryThumbnail": {
+                                                                "thumbnailViewModel": {
+                                                                    "image": {"sources": [{"url": f"https://i.ytimg.com/vi/{VID}/hqdefault.jpg"}]},
+                                                                    "overlays": [
+                                                                        {
+                                                                            "thumbnailOverlayBadgeViewModel": {
+                                                                                "thumbnailBadges": [
+                                                                                    {"thumbnailBadgeViewModel": {"text": "12 videos"}}
+                                                                                ]
+                                                                            }
+                                                                        }
+                                                                    ],
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                }
+                                            },
+                                            {
+                                                "gridPlaylistRenderer": {
+                                                    "playlistId": "PLClassic12345",
+                                                    "title": {"runs": [{"text": "Classic Grid Mix"}]},
+                                                    "videoCountText": {"runs": [{"text": "1 video"}]},
+                                                    "thumbnail": {"thumbnails": [{"url": "https://evil.example/bad.jpg"}]},
+                                                }
+                                            },
+                                            {
+                                                "lockupViewModel": {
+                                                    "contentId": VID,
+                                                    "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                    "metadata": {"lockupMetadataViewModel": {"title": {"content": "Not a playlist"}}},
+                                                }
+                                            },
+                                            {
+                                                "continuationItemRenderer": {
+                                                    "continuationEndpoint": {
+                                                        "continuationCommand": {"token": "PAGE2_TOK"}
+                                                    }
+                                                }
+                                            },
+                                        ]
+                                    },
+                                }
+                            },
+                        ]
+                    }
+                },
+            }
+            cfg = {"INNERTUBE_API_KEY": "innertube_test_key_12345", "INNERTUBE_CLIENT_VERSION": "2.20260101.00.00"}
+            return httpx.Response(
+                200,
+                text=f"<html><script>ytcfg.set({json.dumps(cfg)}); var ytInitialData = {json.dumps(init)};</script></html>",
+            )
+        if host == "www.youtube.com" and path == "/youtubei/v1/browse":
+            return httpx.Response(
+                200,
+                json={
+                    "onResponseReceivedActions": [
+                        {
+                            "appendContinuationItemsAction": {
+                                "continuationItems": [
+                                    {
+                                        "playlistRenderer": {
+                                            "playlistId": "PLPageTwo67890",
+                                            "title": {"simpleText": "Page Two Sessions"},
+                                            "videoCount": "24",
+                                            "thumbnails": [{"thumbnails": [{"url": f"https://i.ytimg.com/vi/{VID2}/hqdefault.jpg"}]}],
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
         return httpx.Response(599, text="unexpected request in test")
 
 
@@ -130,6 +327,8 @@ def test_adversarial_megabyte_input_parses_fast(payload):
     youtube.extract_video_entries(payload)
     youtube.extract_video_ids(payload)
     youtube.extract_playlist_id(payload)
+    youtube.extract_channel_ref(payload)
+    youtube._parse_youtube_channel_url(payload)
     assert time.perf_counter() - t0 < 0.5
 
 
@@ -367,3 +566,132 @@ def test_ttl_cache_expiry_and_size_bound():
     got = cache.get(4)
     got["v"] = "mutated"
     assert cache.get(4) == {"v": 4}
+
+
+# ---------------------------------------------------------------------------
+# Channel link parsing and public playlists import
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "text,expected_kind,expected_val,expected_path",
+    [
+        ("https://www.youtube.com/@KEXP", "handle", "@KEXP", "/@KEXP/playlists"),
+        ("https://www.youtube.com/@KEXP/playlists", "handle", "@KEXP", "/@KEXP/playlists"),
+        ("https://www.youtube.com/@KEXP/videos?si=abc123", "handle", "@KEXP", "/@KEXP/playlists"),
+        ("youtube.com/@LoFi.Girl-01", "handle", "@LoFi.Girl-01", "/@LoFi.Girl-01/playlists"),
+        ("https://m.youtube.com/@KEXP", "handle", "@KEXP", "/@KEXP/playlists"),
+        ("https://music.youtube.com/channel/UC3I2GFN_F8WudD_2jUZbojA", "channel_id", "UC3I2GFN_F8WudD_2jUZbojA", "/channel/UC3I2GFN_F8WudD_2jUZbojA/playlists"),
+        ("https://www.youtube.com/channel/UC3I2GFN_F8WudD_2jUZbojA/playlists", "channel_id", "UC3I2GFN_F8WudD_2jUZbojA", "/channel/UC3I2GFN_F8WudD_2jUZbojA/playlists"),
+        ("https://www.youtube.com/c/KEXPRadio/playlists", "custom", "KEXPRadio", "/c/KEXPRadio/playlists"),
+        ("https://www.youtube.com/user/kexpradio", "user", "kexpradio", "/user/kexpradio/playlists"),
+        ("https://www.youtube.com/kexpradio", "custom", "kexpradio", "/kexpradio/playlists"),
+        ("@KEXP", "handle", "@KEXP", "/@KEXP/playlists"),
+        ("UC3I2GFN_F8WudD_2jUZbojA", "channel_id", "UC3I2GFN_F8WudD_2jUZbojA", "/channel/UC3I2GFN_F8WudD_2jUZbojA/playlists"),
+    ],
+)
+def test_extract_channel_ref_supports_known_forms(text, expected_kind, expected_val, expected_path):
+    ref = youtube.extract_channel_ref(text)
+    assert ref is not None
+    assert ref["kind"] == expected_kind
+    assert ref["value"] == expected_val
+    assert ref["playlists_path"] == expected_path
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"https://www.youtube.com/watch?v={VID}",
+        "https://www.youtube.com/playlist?list=PLVkZCaO56dXU",
+        f"https://www.youtube.com/shorts/{VID}",
+        "https://www.youtube.com/results?search_query=kexp",
+        "https://www.youtube.com/feed/subscriptions",
+        "https://www.youtube.com/@KEXP?list=PLVkZCaO56dXU",
+        "https://evil.example/@KEXP",
+        "https://evil.example/?u=youtube.com/@KEXP",
+        "https://www.youtube.com/channel/../../etc/passwd",
+        "https://www.youtube.com/@KEXP\nhttps://www.youtube.com/@nprmusic",
+        "javascript:alert(1)",
+        VID,
+        "PLVkZCaO56dXU",
+        "just some random words",
+    ],
+)
+def test_extract_channel_ref_rejects_non_channels_and_foreign_hosts(text):
+    assert youtube.extract_channel_ref(text) is None
+    assert youtube._parse_youtube_channel_url(text) is None
+
+
+def test_fetch_channel_playlists_scrape_parses_all_renderers_and_continuation(fake):
+    res = asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/@KEXP"))
+    assert res["channel_title"] == "KEXP"
+    assert res["channel_id"] == "UC3I2GFN_F8WudD_2jUZbojA"
+    pls = res["playlists"]
+    assert [p["id"] for p in pls] == ["PLVkZCaO56dXU", "PLClassic12345", "PLPageTwo67890"]
+    assert pls[0]["title"] == "AXEAN Festival 2026"
+    assert pls[0]["item_count"] == 12
+    assert pls[0]["thumbnail_url"].startswith("https://i.ytimg.com/")
+    assert pls[1]["item_count"] == 1
+    assert pls[1]["thumbnail_url"] == ""  # untrusted evil.example thumbnail stripped
+    assert pls[2]["item_count"] == 24
+    # Second call hits TTL cache with no extra network traffic.
+    n = len(fake.requests)
+    again = asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/@KEXP"))
+    assert again == res
+    assert len(fake.requests) == n
+
+
+def test_fetch_channel_playlists_with_api_key_uses_data_api_and_never_scrapes(fake, monkeypatch):
+    monkeypatch.setenv("YOUTUBE_API_KEY", "secret-yt-key")
+    res = asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/@KEXP"))
+    assert res["channel_title"] == "KEXP"
+    assert [p["id"] for p in res["playlists"]] == ["PL11111111111", "PL33333333333"]  # private playlist filtered out
+    assert res["playlists"][0]["item_count"] == 12
+    assert res["playlists"][1]["thumbnail_url"] == ""  # evil thumbnail stripped
+    assert [(r.url.host, r.url.path) for r in fake.requests] == [
+        ("www.googleapis.com", "/youtube/v3/channels"),
+        ("www.googleapis.com", "/youtube/v3/playlists"),
+    ]
+    for req in fake.requests:
+        assert req.headers["user-agent"] == HONEST_UA
+        assert "cookie" not in req.headers
+        assert "referer" not in req.headers
+
+
+def test_fetch_channel_api_failure_never_scrapes_or_leaks_key(fake, monkeypatch):
+    monkeypatch.setenv("YOUTUBE_API_KEY", "super-secret-api-key")
+    fake.api_status = 403
+    with pytest.raises(ValueError) as exc:
+        asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/@KEXP"))
+    assert "super-secret-api-key" not in str(exc.value)
+    assert all(r.url.host == "www.googleapis.com" for r in fake.requests)
+
+
+@pytest.mark.parametrize(
+    "bad_channel",
+    [
+        "https://www.youtube.com/@missing",
+        "https://www.youtube.com/channel/UC25uH5w1iX-7W0n9X_iX5wQ",
+    ],
+)
+def test_fetch_missing_channel_raises_value_error(fake, bad_channel):
+    with pytest.raises(ValueError, match="channel"):
+        asyncio.run(youtube.fetch_channel_public_playlists(bad_channel))
+
+
+def test_inspect_channel_vs_playlist_flow(fake):
+    ch_report = asyncio.run(youtube.inspect_youtube_playlist_or_urls("https://www.youtube.com/@KEXP"))
+    assert ch_report["source_type"] == "youtube_channel"
+    assert ch_report["channel_title"] == "KEXP"
+    assert len(ch_report["playlists"]) == 3
+    assert ch_report["tracks"] == []
+
+    # Empty public playlists channel raises helpful ValueError during inspect.
+    empty_data = asyncio.run(youtube.fetch_channel_public_playlists("https://www.youtube.com/@empty"))
+    assert empty_data["playlists"] == []
+    with pytest.raises(ValueError, match="No public playlists"):
+        asyncio.run(youtube.inspect_youtube_playlist_or_urls("https://www.youtube.com/@empty"))
+
+    # Picking one of those playlists still inspects its tracks as youtube_playlist.
+    pl_report = asyncio.run(youtube.inspect_youtube_playlist_or_urls(ch_report["playlists"][0]["url"]))
+    assert pl_report["source_type"] == "youtube_playlist"
+    assert pl_report["youtube_playlist_id"] == "PLVkZCaO56dXU"
+    assert [t["video_id"] for t in pl_report["tracks"]] == [VID]

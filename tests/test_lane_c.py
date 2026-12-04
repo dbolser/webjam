@@ -88,6 +88,55 @@ def test_youtube_playlist_paste_is_a_pointer_for_the_import_sheet(demo):
     assert ptr["type"] == "youtube_playlist" and ptr["source_input"].endswith("PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG")
 
 
+def test_youtube_channel_paste_is_a_pointer_for_the_import_sheet(demo):
+    res = resolve(demo, "https://www.youtube.com/@KEXP/playlists")
+    assert res["items"] == []
+    ptr = res["pointers"][0]
+    assert ptr["type"] == "youtube_channel" and ptr["channel"] == "@KEXP"
+    assert ptr["source_input"] == "https://www.youtube.com/@KEXP/playlists"
+    assert ptr["import_endpoint"] == "/api/playlists/import/inspect"
+    # Bare @mentions in prose stay ignored.
+    assert resolve(demo, "Hey @KEXP check this out") == {"sources": [], "items": [], "pointers": [], "unresolved": []}
+
+
+def test_import_inspect_youtube_channel_in_demo(demo, monkeypatch):
+    import app.main
+
+    async def fake_inspect(source_input, max_tracks=30):
+        return {
+            "source_type": "youtube_channel",
+            "channel_id": "UC3I2GFN_F8WudD_2jUZbojA",
+            "channel_title": "KEXP",
+            "channel_url": "https://www.youtube.com/@KEXP",
+            "title": "KEXP",
+            "total_playlists": 1,
+            "playlists": [
+                {
+                    "id": "PLVkZCaO56dXU",
+                    "title": "AXEAN Festival 2026",
+                    "item_count": 12,
+                    "thumbnail_url": "https://i.ytimg.com/vi/Qws6-I8IDQE/hqdefault.jpg",
+                    "url": "https://www.youtube.com/playlist?list=PLVkZCaO56dXU",
+                }
+            ],
+            "tracks": [],
+        }
+
+    monkeypatch.setattr(app.main, "inspect_youtube_playlist_or_urls", fake_inspect)
+    res = ok(demo.post("/api/playlists/import/inspect", json={"source_input": "https://www.youtube.com/@KEXP"}))
+    assert res["source_type"] == "youtube_channel"
+    assert res["playlists"][0]["id"] == "PLVkZCaO56dXU"
+
+
+def test_import_inspect_requires_auth_in_google_mode(google):
+    anon = google.post(
+        "/api/playlists/import/inspect",
+        json={"source_input": "https://www.youtube.com/@KEXP"},
+        headers={"X-Webjam": "1"},
+    )
+    assert anon.status_code == 401
+
+
 def test_promote_selection_then_undo_with_the_response_group(demo):
     assert order(5) == [16, 17]
     res = ok(demo.post("/api/me/crate/promote", json={
